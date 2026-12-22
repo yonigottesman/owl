@@ -4,6 +4,17 @@ import Darwin
 import ServiceManagement
 
 @main
+enum OwlMain {
+    static func main() {
+        if let command = OwlCommand.parse(CommandLine.arguments) { exit(CommandLineTool.run(command)) }
+        let defaults = UserDefaults.standard
+        defaults.set(Duration.saved(minutes: defaults.object(forKey: "durationMinutes") as? Int,
+                                    oldPosition: defaults.object(forKey: "durationPosition") as? Double),
+                     forKey: "durationMinutes")
+        OwlApp.main()
+    }
+}
+
 struct OwlApp: App {
     @StateObject private var model = OwlModel()
 
@@ -21,10 +32,25 @@ struct OwlApp: App {
 struct OwlPanel: View {
     @ObservedObject var model: OwlModel
     @State private var quitHovered = false
-    @AppStorage("durationPosition") private var durationPosition = 3.0
-    private let durations = [1, 3, 6, 9, 0]
-    private var selectedIndex: Int { min(4, max(0, Int(durationPosition.rounded()))) }
-    private var selectedHours: Int { durations[selectedIndex] }
+    @AppStorage("durationMinutes") private var selectedMinutes = Duration.standard
+    @State private var durationDraft: String?
+    private var sliderPosition: Binding<Double> {
+        Binding(get: { Duration.position(of: selectedMinutes) },
+                set: { selectedMinutes = Duration.snapped($0); durationDraft = nil })
+    }
+
+    // False when the typed text is not a duration; the field then stays open.
+    private func commitDuration() -> Bool {
+        guard let draft = durationDraft else { return true }
+        if draft.trimmingCharacters(in: .whitespaces).isEmpty {
+            durationDraft = nil // Nothing typed: keep the current selection.
+            return true
+        }
+        guard let minutes = Duration.parse(draft) else { return false }
+        selectedMinutes = minutes
+        durationDraft = nil
+        return true
+    }
 
     var body: some View {
         VStack(spacing: 16) {
@@ -44,23 +70,30 @@ struct OwlPanel: View {
                     HStack {
                         Text("Keep awake").fontWeight(.medium)
                         Spacer()
-                        Text(selectedHours == 0 ? "∞" : "\(selectedHours) \(selectedHours == 1 ? "hour" : "hours")")
-                            .foregroundStyle(.secondary)
+                        DurationField(minutes: selectedMinutes, draft: $durationDraft) { _ = commitDuration() }
+                            .frame(height: 20)
+                            .disabled(model.busy)
                     }
-                    Slider(value: $durationPosition, in: 0...4, step: 1)
+                    Slider(value: sliderPosition, in: 0...Double(Duration.labels.count - 1))
                         .accessibilityLabel("Keep awake duration")
-                        .accessibilityValue(selectedHours == 0 ? "Unlimited" : "\(selectedHours) hours")
+                        .accessibilityValue(selectedMinutes == Duration.unlimited ? "Unlimited" : Duration.label(selectedMinutes))
+                        .accessibilityAdjustableAction { direction in
+                            selectedMinutes = direction == .increment
+                                ? Duration.next(after: selectedMinutes) : Duration.previous(before: selectedMinutes)
+                            durationDraft = nil
+                        }
                     HStack(spacing: 0) {
-                        ForEach(Array(durations.enumerated()), id: \.offset) { index, hours in
+                        ForEach(Array(Duration.labels.enumerated()), id: \.offset) { index, minutes in
                             if index > 0 { Spacer(minLength: 0) }
-                            Text(hours == 0 ? "∞" : "\(hours)")
-                                .foregroundStyle(index == selectedIndex ? Color.primary : Color.secondary)
-                                .frame(width: 16)
+                            Text(Duration.shortLabel(minutes))
+                                .foregroundStyle(minutes == selectedMinutes ? Color.primary : Color.secondary)
+                                .fixedSize()
+                                .frame(width: 16, alignment: index == 0 ? .leading : .center)
                         }
                     }
                     .font(.caption)
                 }
-                Button { model.start(hours: selectedHours) } label: {
+                Button { if commitDuration() { model.start(minutes: selectedMinutes) } } label: {
                     Text(model.busy ? "Starting…" : "Start")
                         .frame(maxWidth: .infinity)
                 }
@@ -113,7 +146,62 @@ struct OwlPanel: View {
         .padding(18)
         .frame(width: 300)
         .background(PanelFocusDismissal())
-        .onAppear { model.panelOpened() }
+        .onAppear {
+            durationDraft = nil
+            model.panelOpened()
+        }
+    }
+}
+
+// Shows the selected duration; clicking it allows typing any other length.
+private struct DurationField: View {
+    let minutes: Int
+    @Binding var draft: String?
+    let commit: () -> Void
+    @FocusState private var focused: Bool
+    @State private var hovering = false
+
+    var body: some View {
+        if let text = draft {
+            TextField("1h 30m", text: Binding(get: { text }, set: { draft = $0 }))
+                .textFieldStyle(.plain)
+                .multilineTextAlignment(.trailing)
+                .foregroundStyle(Duration.parse(text) == nil && !text.isEmpty ? Color.red : Color.primary)
+                .frame(width: 80)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.primary.opacity(0.10))
+                }
+                .focused($focused)
+                .onAppear { focused = true }
+                .onSubmit(commit)
+                .onExitCommand { draft = nil }
+                .accessibilityLabel("Keep awake duration")
+                .help("1 minute to 24 hours, such as 90m or 1h 30m")
+        } else {
+            Button {
+                hovering = false
+                draft = minutes == Duration.unlimited ? "" : Duration.label(minutes)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(Duration.label(minutes)).monospacedDigit()
+                    Image(systemName: "pencil").imageScale(.small)
+                }
+                    .foregroundStyle(hovering ? Color.primary : Color.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background {
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Color.primary.opacity(hovering ? 0.12 : 0.06))
+                    }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .help("Click to type a duration")
+        }
     }
 }
 
@@ -267,12 +355,11 @@ final class OwlModel: ObservableObject {
     @Published private(set) var deadline: TimeInterval?
     var remainingTime: String {
         guard active else { return "00:00 left" }
-        guard let deadline else { return "Until turned off" }
-        let minutes = Int(ceil(min(9 * 3600, max(0, deadline - Date().timeIntervalSince1970)) / 60))
-        return String(format: "%02d:%02d left", minutes / 60, minutes % 60)
+        return Duration.remaining(until: deadline, now: Date().timeIntervalSince1970)
     }
     @Published private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
     private var request: Request?
+    private var stoppingID: UUID?
     private var statusEvents: FileEvents?
     private var helperExit: DispatchSourceProcess?
     private var helperPID: Int32?
@@ -283,29 +370,19 @@ final class OwlModel: ObservableObject {
 
     init() {
         NSApp.setActivationPolicy(.accessory)
-        let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Owl")
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        lockFD = open(directory.appendingPathComponent("instance.lock").path, O_CREAT | O_RDWR, 0o600)
+        try? FileManager.default.createDirectory(at: AppInstance.directory, withIntermediateDirectories: true)
+        lockFD = open(AppInstance.lockPath, O_CREAT | O_RDWR, 0o600)
         guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { exit(0) }
+        AppInstance.record(pid: getpid(), in: lockFD)
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
             // The helper also restores sleep if this process is force-quit.
-            try? FileManager.default.removeItem(atPath: owlRoot + "/requests/request.json")
+            try? HelperClient.clearRequest()
         }
         observeStatus()
         refreshStatus()
     }
 
-    private var helperReady: Bool {
-        guard let status = readStatus() else { return false }
-        return status.helperVersion == owlHelperVersion &&
-            status.helperPID.map { kill($0, 0) == 0 || errno == EPERM } == true &&
-            FileManager.default.isWritableFile(atPath: owlRoot + "/requests")
-    }
-
-    private func readStatus() -> Status? {
-        guard let data = FileManager.default.contents(atPath: owlRoot + "/status.json") else { return nil }
-        return try? JSONDecoder().decode(Status.self, from: data)
-    }
+    private var helperReady: Bool { HelperClient.isReady }
 
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
@@ -323,7 +400,7 @@ final class OwlModel: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    func start(hours: Int) {
+    func start(minutes: Int) {
         guard !busy, !active else { return }
         busy = true
         Task {
@@ -354,12 +431,12 @@ final class OwlModel: ObservableObject {
                     await waitForHelper()
                     guard helperReady else { throw OwlError.message("The helper did not start. Please try again.") }
                 }
-                let r = Request(id: UUID(), hours: hours, pid: getpid(),
+                let r = Request(id: UUID(), minutes: minutes, pid: getpid(),
                                 keepAwakeOnBattery: keepAwakeOnBattery, sleepOnLowBattery: sleepOnLowBattery)
                 observeStatus()
                 request = r
                 armConfirmationTimeout()
-                try write(r)
+                try HelperClient.send(r)
                 lastError = nil
             } catch {
                 confirmationTimeout?.cancel()
@@ -373,17 +450,13 @@ final class OwlModel: ObservableObject {
 
     func stop() {
         do {
-            let path = owlRoot + "/requests/request.json"
-            if FileManager.default.fileExists(atPath: path) { try FileManager.default.removeItem(atPath: path) }
+            stoppingID = HelperClient.readStatus()?.id
+            try HelperClient.clearRequest()
             request = nil
             busy = true
             armConfirmationTimeout()
             refreshStatus()
         } catch { showError(error.localizedDescription) }
-    }
-
-    private func write(_ r: Request) throws {
-        try JSONEncoder().encode(r).write(to: URL(fileURLWithPath: owlRoot + "/requests/request.json"), options: .atomic)
     }
 
     func panelOpened() {
@@ -437,7 +510,7 @@ final class OwlModel: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.busy else { return }
             // Remove an unconfirmed start so it cannot become active later.
-            try? FileManager.default.removeItem(atPath: owlRoot + "/requests/request.json")
+            if let request = self.request { HelperClient.withdraw(request.id) }
             self.request = nil
             self.confirmationPending = false
             self.busy = false
@@ -449,7 +522,7 @@ final class OwlModel: ObservableObject {
 
     private func refreshStatus() {
         launchAtLogin = SMAppService.mainApp.status == .enabled
-        guard let status = readStatus() else { return }
+        guard let status = HelperClient.readStatus() else { return }
         if helperPID != status.helperPID {
             helperExit?.cancel()
             helperExit = nil
@@ -474,14 +547,20 @@ final class OwlModel: ObservableObject {
         deadline = status.deadline
         updateBackupWiFi()
         if let message = status.error {
+            // The `owl` command reports its own failed starts.
+            let failedElsewhere = !status.active && status.id != nil && status.id != request?.id
             request = nil; busy = false
             confirmationTimeout?.cancel()
-            showError(message)
+            if !failedElsewhere { showError(message) }
         }
         if let r = request, status.id == r.id {
             busy = false
             confirmationTimeout?.cancel()
             if !status.active { request = nil }
+        } else if status.active && (request != nil || busy && status.id != stoppingID) {
+            // The `owl` command started another session in place of the one started or stopped here.
+            request = nil; busy = false
+            confirmationTimeout?.cancel()
         } else if request == nil && !status.active && confirmationPending {
             busy = false
             confirmationTimeout?.cancel()
@@ -492,10 +571,15 @@ final class OwlModel: ObservableObject {
     private func showError(_ message: String) {
         guard lastError != message else { return }
         lastError = message
-        let alert = NSAlert(); alert.messageText = "Owl"; alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        // Running the alert from the run loop, not the main queue, lets status updates continue behind it.
+        RunLoop.main.perform {
+            MainActor.assumeIsolated {
+                let alert = NSAlert(); alert.messageText = "Owl"; alert.informativeText = message
+                alert.addButton(withTitle: "OK")
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
     }
 }
 
